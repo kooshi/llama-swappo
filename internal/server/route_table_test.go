@@ -87,6 +87,16 @@ func TestServer_RouteAccess(t *testing.T) {
 		"DELETE /api/captures/{id}":          operator,
 		"/api/mcp":                           operator,
 	}
+	// Ollama-compatible API (llama-swappo).
+	want["HEAD /{$}"] = public
+	for _, pattern := range []string{
+		"HEAD /api/version", "GET /api/tags", "POST /api/show", "GET /api/ps",
+		"POST /api/generate", "POST /api/chat", "POST /api/embed", "POST /api/embeddings",
+		"POST /api/pull", "POST /api/push", "POST /api/copy", "POST /api/create",
+		"POST /api/delete", "POST /api/blobs/{digest}",
+	} {
+		want[pattern] = inference
+	}
 	for _, path := range modelPostJSONRoutes {
 		want["POST "+path] = inference
 	}
