@@ -629,6 +629,9 @@ func (s *Server) routes() {
 		rt.handleFunc("/api/mcp", grant.Operator, s.handleAPIMCP)
 	}
 
+	// Ollama-compatible API (llama-swappo).
+	s.registerOllamaRoutes(rt)
+
 	s.routeAccess = rt.access
 	s.mux = mux
 	s.handler = chain.New(CreateRequestLogMiddleware(s.logs.HttpLogs), CreateCORSMiddleware(s.cfg)).Then(mux)
