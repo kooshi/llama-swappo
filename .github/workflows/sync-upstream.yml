@@ -1,0 +1,126 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # Run daily at 2 AM UTC - adjust as needed
+    - cron: '0 2 * * *'
+  workflow_dispatch: # Allows manual triggering
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # GitHub refuses any push from the built-in GITHUB_TOKEN that creates
+          # or updates a file under .github/workflows/, and no `permissions:`
+          # scope lifts that. Since this job mirrors upstream verbatim, every
+          # sync carrying an upstream workflow change is rejected outright.
+          # SYNC_PAT is a classic PAT with the `workflow` scope; the fallback
+          # keeps the job working for syncs that touch no workflow files.
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/mostlygeek/llama-swap.git || true
+          git fetch upstream
+
+      # push_branch reports the workflow-permission rejection in its own words,
+      # so a failed run says what to do instead of only what git printed.
+      - name: Define push helper
+        run: |
+          cat > "$RUNNER_TEMP/push_branch.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -u
+          if git push "$@" 2> "$RUNNER_TEMP/push.err"; then
+            cat "$RUNNER_TEMP/push.err" >&2
+            exit 0
+          fi
+          cat "$RUNNER_TEMP/push.err" >&2
+          if grep -q 'refusing to allow' "$RUNNER_TEMP/push.err"; then
+            echo "::error::This sync carries an upstream change under .github/workflows/, which the token in use may not push. Add a repository secret named SYNC_PAT holding a classic PAT with the 'workflow' scope, then re-run this job."
+          fi
+          exit 1
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/push_branch.sh"
+
+      - name: Update upstream-main branch
+        run: |
+          git checkout -B upstream-main upstream/main
+          "$RUNNER_TEMP/push_branch.sh" origin upstream-main --force
+
+      - name: Attempt rebase onto upstream
+        id: rebase
+        run: |
+          git checkout main
+          git pull origin main
+          
+          # Check if there are any new upstream changes
+          UPSTREAM_COMMIT=$(git rev-parse upstream-main)
+          CURRENT_BASE=$(git merge-base main upstream-main)
+          
+          if [ "$UPSTREAM_COMMIT" = "$CURRENT_BASE" ]; then
+            echo "rebase_result=no_changes" >> $GITHUB_OUTPUT
+            echo "No new changes from upstream"
+          else
+            # Try to rebase main onto upstream-main
+            if git rebase upstream-main; then
+              "$RUNNER_TEMP/push_branch.sh" origin main --force-with-lease
+              echo "rebase_result=success" >> $GITHUB_OUTPUT
+              echo "Successfully rebased onto upstream changes"
+            else
+              # Rebase failed due to conflicts
+              git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+              git rebase --abort
+              echo "rebase_result=conflict" >> $GITHUB_OUTPUT
+              echo "Rebase conflicts detected"
+            fi
+          fi
+
+      - name: Summary
+        run: |
+          echo "## Sync Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- Upstream remote: ✅ Updated" >> $GITHUB_STEP_SUMMARY
+          echo "- upstream-main branch: ✅ Updated" >> $GITHUB_STEP_SUMMARY
+          
+          case "${{ steps.rebase.outputs.rebase_result }}" in
+            "success")
+              echo "- Rebase to main: ✅ Success" >> $GITHUB_STEP_SUMMARY
+              ;;
+            "no_changes")
+              echo "- Rebase to main: ℹ️ No new changes" >> $GITHUB_STEP_SUMMARY
+              ;;
+            "conflict")
+              echo "- Rebase to main: ⚠️ Conflicts detected - manual intervention required" >> $GITHUB_STEP_SUMMARY
+              {
+                echo
+                echo "Conflicted files:"
+                sed 's/.*/- `&`/' "$RUNNER_TEMP/conflicts.txt"
+                echo
+                echo "To resolve:"
+                echo '```'
+                echo "git fetch origin && git checkout --detach origin/main"
+                echo "git rebase origin/upstream-main"
+                echo "# fix the conflicts, git add them, then: git rebase --continue"
+                echo "git push origin HEAD:main --force-with-lease"
+                echo '```'
+              } >> $GITHUB_STEP_SUMMARY
+              ;;
+          esac
+
+      # Failing the run is the notification: GitHub emails on a failed workflow.
+      # Kept last so the summary above is still written.
+      - name: Fail on conflict
+        if: steps.rebase.outputs.rebase_result == 'conflict'
+        run: |
+          echo "::error title=Upstream sync conflict::main no longer rebases cleanly onto upstream-main. Resolve it by hand; the job summary lists the conflicted files and the commands."
+          exit 1
